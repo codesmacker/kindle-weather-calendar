@@ -1,0 +1,22 @@
+services:
+  weather:
+    build: .
+    env_file: .env
+    restart: unless-stopped
+    ports:
+      - "${LAN_IP:?Set LAN_IP in .env}:8088:8080"
+    volumes:
+      - ./data:/app/data
+    environment:
+      EVENTS_FILE: /app/data/events.txt
+  calendar:
+    build: .
+    command: ["python", "-u", "events.py"]
+    env_file: .env
+    restart: unless-stopped
+    ports:
+      - "${LAN_IP:?Set LAN_IP in .env}:8089:8080"
+    volumes:
+      - ./data:/app/data
+    environment:
+      EVENTS_FILE: /app/data/events.txt
