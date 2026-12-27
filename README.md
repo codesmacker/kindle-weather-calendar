@@ -38,7 +38,8 @@ cp .env.example .env
 nano .env
 ```
 
-Replace the example address with the actual address of the server. Use decimal coordinates and an IANA time zone for the location shown on the display.
+Replace the example address with the actual address of the server. Use decimal coordinates and an IANA time zone for the location shown on the display. 
+You can find out your data here: https://www.latlong.net/
 
 ```dotenv
 LAN_IP=192.168.1.50
