@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Local calendar editor for the Kindle weather display."""
-import hashlib
+import base64
 import hmac
 import html
 import os
@@ -12,7 +12,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-FILE = Path(os.environ.get("EVENTS_FILE", "/data/events.txt"))
+from station_common import key, parse_line, tr
+
+def person_label(name):
+    if not name:
+        return tr("Ohne Zuordnung","Unassigned")
+    return tr(name, {"Frau": "Woman", "Mann": "Man"}[name])
+
+FILE = Path(os.environ.get("TERMINE_FILE", "/data/termine.txt"))
 PORT = int(os.environ.get("PORT", "8080"))
 TOKEN = secrets.token_urlsafe(32)
 LOCK = threading.Lock()
@@ -25,29 +32,6 @@ def read_lines():
         return FILE.read_text(encoding="utf-8-sig").splitlines()
     except FileNotFoundError:
         return []
-
-def key(line):
-    return hashlib.sha256(line.encode("utf-8")).hexdigest()
-
-def parse_line(line):
-    try:
-        stamp, title = line.split("|", 1)
-        parts = stamp.strip().replace("T"," ").split()
-        if len(parts) not in (1, 2):
-            return None
-        day = date.fromisoformat(parts[0]).isoformat()
-        hm = time.fromisoformat(parts[1]).strftime("%H:%M") if len(parts) == 2 else ""
-        person = ""
-        for name in ("Woman","Man"):
-            prefix = "@PW4:" + name + "|"
-            if title.startswith(prefix):
-                person, title = name, title[len(prefix):]
-                break
-        if not title.strip():
-            return None
-        return {"id": key(line), "date": day, "time": hm, "person":person, "title": title.strip()}
-    except ValueError:
-        return None
 
 def write_lines(lines):
     FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -65,38 +49,38 @@ def write_lines(lines):
 
 def update(action, original, day, hm, title, person):
     if action not in ("add", "edit", "delete"):
-        raise ValueError("Unknown action.")
+        raise ValueError(tr("Unbekannte Aktion.","Unknown action."))
     with LOCK:
         lines = read_lines()
-        indices = [i for i, line in enumerate(lines) if key(line) == original and parse_line(line)]
-        if action in ("edit", "delete") and len(indices) != 1:
-            raise ValueError("Event changed. Reload this page.")
+        if action != "add":
+            indices = [i for i, line in enumerate(lines) if key(line) == original and parse_line(line)]
+            if len(indices) != 1:
+                raise ValueError(tr("Der Termin wurde inzwischen geändert. Bitte Seite neu laden.","This event has changed. Reload the page."))
         if action == "delete":
             del lines[indices[0]]
         else:
-            if person not in ("Woman","Man"):
-                raise ValueError("Select a person.")
+            if person not in ("Frau","Mann"):
+                raise ValueError(tr("Bitte Frau oder Mann auswählen.","Select a person."))
             title = title.strip()
-            if not title or len(title) > 100 or any(c in title for c in "\r\n"):
-                raise ValueError("Enter a title of 1 to 100 characters.")
+            if not title or len(title) > 100 or len(title.splitlines()) != 1:
+                raise ValueError(tr("Bitte einen Titel mit 1 bis 100 Zeichen eingeben.","Enter a title of 1 to 100 characters."))
             try:
                 day = date.fromisoformat(day).isoformat()
                 hm = time.fromisoformat(hm).strftime("%H:%M") if hm else ""
             except ValueError:
-                raise ValueError("Check date and time.")
+                raise ValueError(tr("Bitte ein gültiges Datum und eine gültige Uhrzeit wählen.","Enter a valid date and time."))
             new = day + (" " + hm if hm else "") + "|@PW4:" + person + "|" + title
             if any(line == new and (action != "edit" or i != indices[0]) for i, line in enumerate(lines)):
-                raise ValueError("Event already exists.")
+                raise ValueError(tr("Dieser Termin existiert bereits.","This event already exists."))
             if action == "edit":
                 lines[indices[0]] = new
             else:
                 lines.append(new)
         write_lines(lines)
 
-import base64
-PORTRAITS = {n:base64.b64encode(Path("faces/"+n.lower()+".png").read_bytes()).decode() for n in ("Woman","Man")}
+PORTRAITS = {name:base64.b64encode((Path(__file__).parent/"assets"/(name+".png")).read_bytes()).decode() for name in ("Frau","Mann")}
 def options(item):
-    return "".join('<label class="choice"><input type="radio" name="person" value="'+name+'" required '+('checked' if item.get("person")==name else '')+'><img alt="" width="46" height="46" src="data:image/png;base64,'+PORTRAITS[name]+'">'+name+'</label>' for name in ("Woman","Man"))
+    return "".join('<label class="choice"><input type="radio" name="person" value="'+name+'" required '+('checked' if item.get("person")==name else '')+'><img alt="" width="46" height="46" src="data:image/png;base64,'+PORTRAITS[name]+'">'+person_label(name)+'</label>' for name in ("Frau","Mann"))
 CSS = """
 *{box-sizing:border-box}body{margin:0;background:#f3f5f2;color:#232b25;font:16px/1.5 system-ui,sans-serif}
 main{max-width:760px;margin:0 auto;padding:32px 18px 48px}header{margin-bottom:26px}
@@ -111,8 +95,6 @@ button,.button{border:0;border-radius:9px;background:#315c41;color:white;padding
 .item:first-of-type{border-top:0}.date{font-size:13px;font-weight:600;color:#46664e}.title{font-weight:600;font-size:17px;overflow-wrap:anywhere}
 .notice{background:#e8f4e9;padding:12px;border-radius:9px;margin-bottom:14px}.error{background:#fde9e8;color:#8c2525}.muted{color:#65736b;font-size:13px}
 @media(max-width:480px){main{padding:22px 12px}.panel{padding:16px}.item{align-items:flex-start;flex-direction:column}.fields{gap:8px}}
-"""
-CSS += """
 .choice{display:flex;align-items:center;justify-content:center;gap:8px;cursor:pointer;background:white;border:2px solid #dfe5dd;border-radius:12px;padding:7px 2px;margin:0 0 16px}
 .choice:has(:checked){border-color:#315c41;background:#ebf4eb}.choice input{margin:0;width:16px;accent-color:#315c41}.choice img{border-radius:50%}
 @media(max-width:390px){.choice img{width:32px;height:32px}.choice{gap:4px}}
@@ -127,38 +109,40 @@ def page(query, error=""):
     token = f'<input type="hidden" name="token" value="{TOKEN}">'
     notice = f'<div class="notice error" role="alert">{esc(error)}</div>' if error else ""
     if query.get("saved") and not error:
-        notice = '<div class="notice" role="status">Changes saved.</div>'
+        notice = f'<div class="notice" role="status">{tr("Änderung gespeichert.","Changes saved.")}</div>'
     confirm = ""
     if delete:
-        confirm = f'''<section class="panel"><h2>Delete event?</h2><p>{esc(delete["title"])} · {delete["person"] or "Unassigned"}</p>
-          <form action="/" method="post" class="actions">{token}<input type="hidden" name="action" value="delete">
-          <input type="hidden" name="original" value="{delete["id"]}"><button class="danger">Delete permanently</button>
-          <a class="button secondary" href="/">Cancel</a></form></section>'''
+        confirm = f'''<section class="panel"><h2>{tr("Termin löschen?","Delete event?")}</h2><p>{esc(delete["title"])} · {person_label(delete["person"])}</p>
+          <form method="post" action="/" class="actions">{token}<input type="hidden" name="action" value="delete">
+          <input type="hidden" name="original" value="{delete["id"]}"><button class="danger">{tr("Endgültig löschen","Delete permanently")}</button>
+          <a class="button secondary" href="/">{tr("Abbrechen","Cancel")}</a></form></section>'''
     rows = []
     for e in entries:
-        day = date.fromisoformat(e["date"]).strftime("%Y-%m-%d")
-        label = f"{day} · {e['time'] or 'All day'}"
-        rows.append(f'''<div class="item"><div><div class="date">{esc(label)} · {e["person"] or "Unassigned"}</div>
+        day = date.fromisoformat(e["date"]).strftime(tr("%d.%m.%Y","%Y-%m-%d"))
+        label = f"{day} · {e['time'] or tr('Ganztägig','All day')}"
+        rows.append(f'''<div class="item"><div><div class="date">{esc(label)} · {person_label(e["person"])}</div>
           <div class="title">{esc(e["title"])}</div></div><div class="actions">
-          <a class="button secondary" href="/?edit={e["id"]}">Edit</a>
-          <a class="button secondary" href="/?delete={e["id"]}">Delete</a></div></div>''')
-    return f'''<!doctype html><html lang="en"><head><meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1"><title>Family calendar</title>
-    <style>{CSS}</style></head><body><main><header><div class="eyebrow">Kindle Weather</div>
-    <h1>Family calendar</h1><p>Plan the week together.</p></header>
-    {notice}{confirm}<section class="panel"><h2>{"Edit event" if edit else "New event"}</h2>
-    <form action="/" method="post">{token}<input type="hidden" name="action" value="{"edit" if edit else "add"}">
+          <a class="button secondary" href="/?edit={e["id"]}">{tr("Bearbeiten","Edit")}</a>
+          <a class="button secondary" href="/?delete={e["id"]}">{tr("Löschen","Delete")}</a></div></div>''')
+    cancel_link = '<a class="button secondary" href="/">'+tr("Abbrechen","Cancel")+'</a>' if edit else ""
+    contents = ''.join(rows) or '<p>'+tr("Es sind noch keine Termine eingetragen.","No events yet.")+'</p>'
+    return f'''<!doctype html><html lang="{tr('de','en')}"><head><meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1"><title>{tr("Familien-Termine","Family calendar")}</title>
+    <style>{CSS}</style></head><body><main><header><div class="eyebrow">{tr("Kindle-Wetterstation","Kindle weather station")}</div>
+    <h1>{tr("Familien-Termine","Family calendar")}</h1><p>{tr("Gemeinsame wichtige Termine für eure Wetterstation.","Shared events for your weather display.")}</p></header>
+    {notice}{confirm}<section class="panel"><h2>{tr("Termin bearbeiten","Edit event") if edit else tr("Neuen Termin hinzufügen","New event")}</h2>
+    <form method="post" action="/">{token}<input type="hidden" name="action" value="{"edit" if edit else "add"}">
     <input type="hidden" name="original" value="{esc(item["id"])}">
-    <div class="fields"><div><label for="date">Date</label>
+    <div class="fields"><div><label for="date">{tr("Datum","Date")}</label>
     <input id="date" name="date" type="date" value="{esc(item["date"])}" required></div>
-    <div><label for="time">Time (optional)</label><input id="time" name="time" type="time" value="{esc(item["time"])}"></div></div>
-    <label>Who?</label><div class="fields">{options(item)}</div>
-    <label for="title">Title</label><input id="title" name="title" maxlength="100" placeholder="e.g. Dentist or birthday" value="{esc(item["title"])}" required>
-    <div class="actions"><button type="submit">{"Save changes" if edit else "Add event"}</button>
-    {('<a class="button secondary" href="/">Cancel</a>' if edit else '')}</div></form></section>
-    <section class="panel"><h2>Saved events ({len(entries)})</h2>
-    {''.join(rows) if rows else '<p>No events yet.</p>'}
-    <p class="muted">The display shows up to seven events from today onwards. You can still edit past events here.</p>
+    <div><label for="time">{tr("Uhrzeit (optional)","Time (optional)")}</label><input id="time" name="time" type="time" value="{esc(item["time"])}"></div></div>
+    <label>{tr("Für wen?","Who is it for?")}</label><div class="fields">{options(item)}</div>
+    <label for="title">{tr("Termin","Event")}</label><input id="title" name="title" maxlength="100" placeholder="{tr("z. B. Zahnarzt, Geburtstag","e.g. dentist, birthday")}" value="{esc(item["title"])}" required>
+    <div class="actions"><button type="submit">{tr("Änderung speichern","Save changes") if edit else tr("Termin hinzufügen","Add event")}</button>
+    {cancel_link}</div></form></section>
+    <section class="panel"><h2>{tr("Gespeicherte Termine","Saved events")} ({len(entries)})</h2>
+    {contents}
+    <p class="muted">{tr("Die Wetterstation zeigt bis zu sieben kommende Termine. Vergangene Termine bleiben hier bearbeitbar.","The display shows up to seven upcoming events. You can still edit past events here.")}</p>
     </section></main></body></html>'''
 
 class Handler(BaseHTTPRequestHandler):
@@ -179,7 +163,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         self.send_page(parse_qs(parsed.query))
     def do_POST(self):
-        if self.path != "/":
+        if urlsplit(self.path).path != "/":
             self.send_error(404)
             return
         try:
@@ -191,8 +175,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         form = parse_qs(self.rfile.read(n).decode("utf-8", errors="replace"), keep_blank_values=True)
         get = lambda k: form.get(k, [""])[0]
-        if not hmac.compare_digest(get("token"), TOKEN):
-            self.send_page(error="Session expired. Reload this page.", status=403)
+        if not hmac.compare_digest(get("token").encode(), TOKEN.encode()):
+            self.send_page(error=tr("Sitzung abgelaufen. Bitte Seite neu laden.","Session expired. Reload the page."), status=403)
             return
         try:
             update(get("action"),get("original"),get("date"),get("time"),get("title"),get("person"))
@@ -200,7 +184,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_page(error=str(exc), status=400)
             return
         except OSError:
-            self.send_page(error="Could not save. Check the server logs.", status=500)
+            self.send_page(error=tr("Die Termindatei konnte nicht gespeichert werden. Bitte Serverprotokoll prüfen.","Could not save the calendar. Check the server logs."), status=500)
             return
         self.send_response(303)
         self.send_header("Location","/?saved=1")

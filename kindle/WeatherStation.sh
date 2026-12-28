@@ -1,13 +1,14 @@
 #!/bin/sh
 
-URL="http://SERVER_IP:8088/weather.png"
+CONFIG=/mnt/us/weather-server.txt
+URL="http://$(tr -d '\r\n' < "$CONFIG" 2>/dev/null):8088/weather.png"
 FBINK="/var/local/kmc/kindlehf/bin/fbink"
 INTERVAL=3600
 WAKE_OFFSET=60
 
 IMAGE="/mnt/us/weather.png"
 TEMP="/mnt/us/weather-new.png"
-LOG="/mnt/us/Weather.log"
+LOG="/mnt/us/Auto-Wetter.log"
 FIFO="/tmp/weather-events-$$"
 
 LISTENER=""
@@ -30,10 +31,15 @@ if ! mkdir "$LOCK" 2>/dev/null; then
 fi
 echo "$$" > "$LOCK/pid" || { rmdir "$LOCK"; exit 1; }
 trap 'rm -f "$LOCK/pid"; rmdir "$LOCK"' EXIT
-if [ -f "$LOG" ] && [ "$(wc -c < "$LOG")" -gt 262144 ]; then
-    mv -f "$LOG" "$LOG.old"
-fi
 exec >> "$LOG" 2>&1
+
+rotate_log() {
+    if [ -f "$LOG" ] && [ "$(wc -c < "$LOG")" -ge 262144 ]; then
+        if mv -f "$LOG" "$LOG.old"; then
+            exec >> "$LOG" 2>&1
+        fi
+    fi
+}
 
 log() {
     echo "$(date): $*"
@@ -65,7 +71,7 @@ cleanup() {
         /sbin/initctl start statusbar 2>/dev/null
     fi
 
-    log "Stopped"
+    log "Station stopped"
     rm -f "$LOCK/pid"
     rmdir "$LOCK"
 }
@@ -90,9 +96,22 @@ hide_weather_chrome() {
     fi
 }
 
-update_weather() {
+wifi_off() {
+    for OFF_TRY in 1 2 3; do
+        lipc-set-prop -i com.lab126.cmd wirelessEnable 0 || log "Wireless disable failed"
+        sleep 1
+        WIFI_STATE=$(lipc-get-prop com.lab126.cmd wirelessEnable 2>/dev/null)
+        if [ "$WIFI_STATE" = 0 ]; then
+            log "Wireless disabled (attempt $OFF_TRY)"
+            return 0
+        fi
+    done
+    log "WARNING: Wireless shutdown unconfirmed"
+    return 1
+}
 
-    log "Refresh started"
+update_weather() {
+    log "Refreshing"
 
     BATTERY=$(lipc-get-prop com.lab126.powerd battLevel 2>/dev/null)
     REQUEST_URL="$URL"
@@ -109,9 +128,15 @@ update_weather() {
             ;;
     esac
 
-    lipc-set-prop -i com.lab126.cmd wirelessEnable 1 || log "Wi-Fi enable failed"
+    lipc-set-prop -i com.lab126.cmd wirelessEnable 1 || log "Wireless enable failed"
 
-    sleep 5
+    # Wait for a default route. Older devices can lack a readable routing table.
+    for SECOND in 1 2 3 4 5; do
+        sleep 1
+        if [ -r /proc/net/route ] && grep -q '^[^[:space:]]*[[:space:]]*00000000[[:space:]]' /proc/net/route; then
+            break
+        fi
+    done
 
     SUCCESS=0
 
@@ -120,19 +145,18 @@ update_weather() {
         rm -f "$TEMP" || break
         if curl -f -sS --connect-timeout 4 --max-time 8 \
             "$REQUEST_URL" -o "$TEMP" &&
-            [ "$(dd if="$TEMP" bs=8 count=1 2>/dev/null; printf .)" = "$(printf '\211PNG\r\n\032\n.')" ]
+            [ "$(dd if="$TEMP" bs=8 count=1 2>/dev/null; printf .)" = "$(printf '\211PNG\r\n\032\n.')" ] &&
+            [ "$(tail -c 8 "$TEMP" 2>/dev/null | dd bs=1 count=4 2>/dev/null)" = IEND ]
         then
             SUCCESS=1
             break
         fi
 
-        log "Download failed: attempt $TRY"
+        log "Download failed, attempt $TRY"
         [ "$TRY" -eq 3 ] || sleep 3
     done
 
-    lipc-set-prop -i com.lab126.cmd wirelessEnable 0 || log "Wi-Fi disable failed"
-
-    sleep 2
+    wifi_off || :
 
     hide_weather_chrome
 
@@ -140,12 +164,12 @@ update_weather() {
         if "$FBINK" -f -g "file=$TEMP"
         then
             if mv -f "$TEMP" "$IMAGE"; then
-                log "Image displayed and saved"
+                log "Image updated and saved"
                 return 0
             fi
             log "Save failed"
         else
-            log "Display failed"
+            log "FBInk display failed"
         fi
     fi
     rm -f "$TEMP"
@@ -157,7 +181,7 @@ show_cached() {
         log "Showing cached image"
         return 0
     fi
-    log "No cached image"
+    log "No usable image"
     return 1
 }
 
@@ -185,9 +209,9 @@ refresh_if_due() {
     slot=$(current_slot)
     if [ "$slot" = "$LAST_ATTEMPT" ]; then
         if [ "$slot" = "$LAST_OK" ]; then
-            log "Already updated this hour"
+            log "Already refreshed"
         else
-            log "Retries exhausted"
+            log "Retry next hour"
         fi
         return
     fi
@@ -195,27 +219,32 @@ refresh_if_due() {
     if update_weather; then
         LAST_OK=$slot
     else
-        log "Refresh failed"
-        show_cached || "$FBINK" -c "Weather unavailable"
+        log "Update unsuccessful"
+        show_cached || "$FBINK" -c "Weather image unavailable"
     fi
 }
 
-log "Weather started"
-for tool in curl dd lipc-get-prop lipc-set-prop lipc-wait-event mkfifo; do
+rotate_log
+log "Station started, target UTC minute 01"
+if ! printf '%s\n' "$URL" | grep -Eq '^http://[0-9]+[.][0-9]+[.][0-9]+[.][0-9]+:8088/weather[.]png$'; then
+    log "Missing weather-server.txt or invalid server IP"
+    exit 1
+fi
+for tool in curl dd tail grep wc lipc-get-prop lipc-set-prop lipc-wait-event mkfifo; do
     command -v "$tool" >/dev/null || { log "Missing: $tool"; exit 1; }
 done
 [ -x "$FBINK" ] || { log "FBInk missing"; exit 1; }
 ORIGINAL_WIFI=$(lipc-get-prop com.lab126.cmd wirelessEnable)
 case "$ORIGINAL_WIFI" in
     0|1) ;;
-    *) log "Unknown initial Wi-Fi state" ;;
+    *) log "Initial Wi-Fi state unknown, leaving Wi-Fi off" ;;
 esac
 
 if lipc-set-prop -s com.lab126.blanket unload screensaver
 then
     SAVER_DISABLED=1
 else
-    log "Cannot disable screensaver"
+    log "Cannot unload screensaver"
     exit 1
 fi
 
@@ -234,6 +263,7 @@ refresh_if_due
 while IFS= read -r EVENT <&3
 do
 
+    rotate_log
     log "$EVENT"
 
     case "$EVENT" in
@@ -245,12 +275,16 @@ do
             ;;
 
         readyToSuspend*)
-            DELAY=$(next_delay)
-            if lipc-set-prop -i com.lab126.powerd rtcWakeup "$DELAY"; then
-                log "Wake requested in $DELAY seconds"
-            else
-                log "Wake request FAILED"
-            fi
+            ARMED=0
+            for ARM_TRY in 1 2 3; do
+                DELAY=$(next_delay)
+                if lipc-set-prop -i com.lab126.powerd rtcWakeup "$DELAY"; then
+                    ARMED=1
+                    log "Wake timer requested: $DELAY seconds (attempt $ARM_TRY)"
+                    break
+                fi
+            done
+            [ "$ARMED" = 1 ] || log "ERROR: rtcWakeup failed"
             ;;
 
         wakeupFromSuspend*)
@@ -267,5 +301,5 @@ do
 
 done
 
-log "Event stream closed"
+log "ERROR: event stream ended"
 exit 1

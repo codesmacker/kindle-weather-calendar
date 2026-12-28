@@ -1,22 +1,32 @@
+name: kindle-weather-station
 services:
   weather:
-    build: .
-    env_file: .env
-    restart: unless-stopped
-    ports:
-      - "${LAN_IP:?Set LAN_IP in .env}:8088:8080"
-    volumes:
-      - ./data:/app/data
+    build: ./server
+    user: "${APP_UID}:${APP_GID}"
     environment:
-      EVENTS_FILE: /app/data/events.txt
+      RADAR: "${STATION_RADAR:-off}"
+      CITY: ${CITY}
+      LAT: ${LAT}
+      LON: ${LON}
+      TZ: ${STATION_ZONE}
+      LANGUAGE_UI: ${STATION_LANG}
+      UNITS: ${STATION_UNITS}
+    ports:
+      - "${LAN_IP:?Run setup.sh first}:8088:8080"
+    volumes:
+      - ./data:/data:ro
+      - ./cache:/cache
+    restart: unless-stopped
   calendar:
-    build: .
-    command: ["python", "-u", "events.py"]
-    env_file: .env
-    restart: unless-stopped
-    ports:
-      - "${LAN_IP:?Set LAN_IP in .env}:8089:8080"
-    volumes:
-      - ./data:/app/data
+    build: ./server
+    command: ["python", "-u", "termine_web.py"]
+    user: "${APP_UID}:${APP_GID}"
     environment:
-      EVENTS_FILE: /app/data/events.txt
+      TZ: ${STATION_ZONE}
+      LANGUAGE_UI: ${STATION_LANG}
+      UNITS: ${STATION_UNITS}
+    ports:
+      - "${LAN_IP:?Run setup.sh first}:8089:8080"
+    volumes:
+      - ./data:/data
+    restart: unless-stopped

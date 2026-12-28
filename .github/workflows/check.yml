@@ -1,0 +1,30 @@
+name: Weather station checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check shell scripts and sample configuration
+        run: |
+          bash -n setup.sh
+          sh -n kindle/WeatherStation.sh
+          printf '192.168.10.42\nBremen\n53.08\n8.80\nEurope/Berlin\nen\nmetric\noff\n' | bash setup.sh
+          docker compose config --quiet
+          git check-ignore .env data/termine.txt kindle/weather-server.txt
+      - name: Simulate Kindle events
+        run: python3 tests/test_kindle.py
+      - name: Build server and run offline integration tests
+        run: |
+          docker build -t station-check ./server
+          for lang in en de; do
+            for units in metric us; do
+              docker run --rm --network none -e LANGUAGE_UI="$lang" -e UNITS="$units" \
+                -e TZ=Europe/Berlin -v "$PWD/tests:/app/tests:ro" -w /app \
+                -e PYTHONPATH=/app station-check python -B tests/test_station.py
+            done
+          done
